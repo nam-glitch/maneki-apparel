@@ -343,6 +343,14 @@ class UpdateProductInput(BaseModel):
     tags:         Optional[str]  = Field(default=None)
     status:       Optional[str]  = Field(default=None, description="active, archived, or draft")
     variants:     Optional[List[Dict[str, Any]]] = Field(default=None)
+    images:       Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description=(
+            "Image objects. Each dict may use: src (remote URL), attachment (base64 file), "
+            "filename, alt, position. Sending this REPLACES the full image list on the product. "
+            "To append a single image without replacing existing ones, use shopify_add_product_image."
+        ),
+    )
 
 
 @mcp.tool(
@@ -350,10 +358,13 @@ class UpdateProductInput(BaseModel):
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 async def shopify_update_product(params: UpdateProductInput) -> str:
-    """Update an existing product. Only provided fields are changed."""
+    """Update an existing product. Only provided fields are changed.
+    Note: passing `images` REPLACES the entire image list. For append semantics,
+    use shopify_add_product_image instead.
+    """
     try:
         product: Dict[str, Any] = {}
-        for field in ["title", "body_html", "vendor", "product_type", "tags", "status", "variants"]:
+        for field in ["title", "body_html", "vendor", "product_type", "tags", "status", "variants", "images"]:
             val = getattr(params, field)
             if val is not None:
                 product[field] = val
@@ -402,6 +413,184 @@ async def shopify_count_products(params: ProductCountInput) -> str:
                 p[field] = val
         data = await _request("GET", "products/count.json", params=p)
         return _fmt(data)
+    except Exception as e:
+        return _error(e)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PRODUCT IMAGES
+# ═══════════════════════════════════════════════════════════════════════════
+
+class ListProductImagesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: int = Field(..., description="Product ID to list images for")
+
+
+@mcp.tool(
+    name="shopify_list_product_images",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def shopify_list_product_images(params: ListProductImagesInput) -> str:
+    """List all images attached to a product, in display order."""
+    try:
+        data   = await _request("GET", f"products/{params.product_id}/images.json")
+        images = data.get("images", [])
+        slim = [
+            {
+                "id":       img.get("id"),
+                "position": img.get("position"),
+                "src":      img.get("src"),
+                "alt":      img.get("alt"),
+                "width":    img.get("width"),
+                "height":   img.get("height"),
+                "variant_ids": img.get("variant_ids", []),
+            }
+            for img in images
+        ]
+        return _fmt({"product_id": params.product_id, "count": len(slim), "images": slim})
+    except Exception as e:
+        return _error(e)
+
+
+class AddProductImageInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    product_id:  int            = Field(..., description="Product ID to add the image to")
+    src:         Optional[str]  = Field(
+        default=None,
+        description="Remote HTTPS URL Shopify will fetch the image from. Use this OR attachment, not both.",
+    )
+    attachment:  Optional[str]  = Field(
+        default=None,
+        description=(
+            "Base64-encoded image bytes (no data: prefix). Use this for locally-generated "
+            "files like AI-generated PNGs. Must be paired with filename."
+        ),
+    )
+    filename:    Optional[str]  = Field(
+        default=None,
+        description="Required when using attachment. Example: 'hero-lifestyle.png'. Controls CDN filename/alt default.",
+    )
+    alt:         Optional[str]  = Field(default=None, description="Alt text (SEO + accessibility)")
+    position:    Optional[int]  = Field(default=None, ge=1, description="1-indexed display order (1 = primary)")
+    variant_ids: Optional[List[int]] = Field(
+        default=None,
+        description="Variant IDs this image should be associated with (e.g. for per-color variant images).",
+    )
+
+    @field_validator("attachment", mode="before")
+    @classmethod
+    def _strip_data_prefix(cls, v):
+        if isinstance(v, str) and v.startswith("data:"):
+            # Accept data:image/png;base64,AAAA... and keep only the payload
+            if "," in v:
+                return v.split(",", 1)[1]
+        return v
+
+
+@mcp.tool(
+    name="shopify_add_product_image",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+async def shopify_add_product_image(params: AddProductImageInput) -> str:
+    """
+    APPEND a single image to an existing product (does not replace existing images).
+
+    Two modes:
+      1. Remote URL — pass `src` (Shopify fetches the image, ideal for supplier CDN / AliExpress).
+      2. Base64 attachment — pass `attachment` + `filename` (ideal for AI-generated PNGs you have locally).
+
+    Exactly one of src/attachment must be supplied.
+    """
+    try:
+        if bool(params.src) == bool(params.attachment):
+            raise ValueError("Provide exactly ONE of `src` (remote URL) or `attachment` (base64 bytes).")
+        if params.attachment and not params.filename:
+            raise ValueError("`filename` is required when using `attachment`.")
+
+        image: Dict[str, Any] = {}
+        if params.src:
+            image["src"] = params.src
+        if params.attachment:
+            image["attachment"] = params.attachment
+        if params.filename:
+            image["filename"] = params.filename
+        if params.alt is not None:
+            image["alt"] = params.alt
+        if params.position is not None:
+            image["position"] = params.position
+        if params.variant_ids:
+            image["variant_ids"] = params.variant_ids
+
+        data = await _request(
+            "POST",
+            f"products/{params.product_id}/images.json",
+            body={"image": image},
+        )
+        result = data.get("image", data)
+        return _fmt({
+            "product_id": params.product_id,
+            "image": {
+                "id":       result.get("id"),
+                "position": result.get("position"),
+                "src":      result.get("src"),
+                "alt":      result.get("alt"),
+                "width":    result.get("width"),
+                "height":   result.get("height"),
+            },
+        })
+    except Exception as e:
+        return _error(e)
+
+
+class UpdateProductImageInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    product_id:  int            = Field(..., description="Owning product ID")
+    image_id:    int            = Field(..., description="Image ID to update")
+    alt:         Optional[str]  = Field(default=None, description="New alt text")
+    position:    Optional[int]  = Field(default=None, ge=1, description="New 1-indexed position")
+    variant_ids: Optional[List[int]] = Field(default=None, description="Replace variant associations with this list")
+
+
+@mcp.tool(
+    name="shopify_update_product_image",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def shopify_update_product_image(params: UpdateProductImageInput) -> str:
+    """Update metadata on an existing product image (alt, position, variant associations)."""
+    try:
+        image: Dict[str, Any] = {"id": params.image_id}
+        if params.alt is not None:
+            image["alt"] = params.alt
+        if params.position is not None:
+            image["position"] = params.position
+        if params.variant_ids is not None:
+            image["variant_ids"] = params.variant_ids
+
+        data = await _request(
+            "PUT",
+            f"products/{params.product_id}/images/{params.image_id}.json",
+            body={"image": image},
+        )
+        return _fmt(data.get("image", data))
+    except Exception as e:
+        return _error(e)
+
+
+class DeleteProductImageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: int = Field(..., description="Owning product ID")
+    image_id:   int = Field(..., description="Image ID to delete")
+
+
+@mcp.tool(
+    name="shopify_delete_product_image",
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+)
+async def shopify_delete_product_image(params: DeleteProductImageInput) -> str:
+    """Permanently remove an image from a product."""
+    try:
+        await _request("DELETE", f"products/{params.product_id}/images/{params.image_id}.json")
+        return f"Image {params.image_id} deleted from product {params.product_id}."
     except Exception as e:
         return _error(e)
 
@@ -923,6 +1112,206 @@ async def shopify_get_shop(params: EmptyInput) -> str:
     try:
         data = await _request("GET", "shop.json")
         return _fmt(data.get("shop", data))
+    except Exception as e:
+        return _error(e)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# METAFIELDS
+# ═══════════════════════════════════════════════════════════════════════════
+
+class ListMetafieldsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    product_id: int            = Field(..., description="Product ID to list metafields for")
+    namespace:  Optional[str]  = Field(default=None, description="Filter by namespace, e.g. 'custom'")
+    limit:      Optional[int]  = Field(default=50, ge=1, le=250)
+
+
+@mcp.tool(
+    name="shopify_list_metafields",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def shopify_list_metafields(params: ListMetafieldsInput) -> str:
+    """List all metafields for a product. Optionally filter by namespace (e.g. 'custom')."""
+    try:
+        p: Dict[str, Any] = {"limit": params.limit}
+        if params.namespace:
+            p["namespace"] = params.namespace
+        data       = await _request("GET", f"products/{params.product_id}/metafields.json", params=p)
+        metafields = data.get("metafields", [])
+        # Return clean summary
+        result = []
+        for mf in metafields:
+            result.append({
+                "id":         mf.get("id"),
+                "namespace":  mf.get("namespace"),
+                "key":        mf.get("key"),
+                "value":      mf.get("value"),
+                "type":       mf.get("type"),
+                "created_at": mf.get("created_at"),
+                "updated_at": mf.get("updated_at"),
+            })
+        return _fmt({"product_id": params.product_id, "count": len(result), "metafields": result})
+    except Exception as e:
+        return _error(e)
+
+
+class SetMetafieldInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    product_id: int           = Field(..., description="Product ID to set metafield on")
+    namespace:  str           = Field(..., description="Metafield namespace, e.g. 'custom'")
+    key:        str           = Field(..., description="Metafield key, e.g. 'urgency_line'")
+    value:      str           = Field(..., description="Metafield value")
+    type:       Optional[str] = Field(default="single_line_text_field", description="Metafield type: single_line_text_field, multi_line_text_field, number_integer, number_decimal, json, boolean, url, file_reference, etc.")
+
+
+@mcp.tool(
+    name="shopify_set_metafield",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def shopify_set_metafield(params: SetMetafieldInput) -> str:
+    """
+    Create or update a metafield on a product (upsert).
+    If a metafield with the same namespace+key already exists, it will be updated.
+    Otherwise a new metafield is created.
+    """
+    try:
+        # Step 1: Check if metafield already exists
+        existing = await _request(
+            "GET",
+            f"products/{params.product_id}/metafields.json",
+            params={"namespace": params.namespace, "key": params.key},
+        )
+        metafields = existing.get("metafields", [])
+
+        # Find matching metafield by namespace+key
+        match = None
+        for mf in metafields:
+            if mf.get("namespace") == params.namespace and mf.get("key") == params.key:
+                match = mf
+                break
+
+        if match:
+            # Step 2a: UPDATE existing metafield
+            mf_id = match["id"]
+            body = {"metafield": {"value": params.value, "type": params.type}}
+            data = await _request("PUT", f"metafields/{mf_id}.json", body=body)
+            result = data.get("metafield", data)
+            return _fmt({"action": "updated", "metafield": {
+                "id": result.get("id"),
+                "namespace": result.get("namespace"),
+                "key": result.get("key"),
+                "value": result.get("value"),
+                "type": result.get("type"),
+            }})
+        else:
+            # Step 2b: CREATE new metafield
+            body = {"metafield": {
+                "namespace": params.namespace,
+                "key":       params.key,
+                "value":     params.value,
+                "type":      params.type,
+            }}
+            data = await _request("POST", f"products/{params.product_id}/metafields.json", body=body)
+            result = data.get("metafield", data)
+            return _fmt({"action": "created", "metafield": {
+                "id": result.get("id"),
+                "namespace": result.get("namespace"),
+                "key": result.get("key"),
+                "value": result.get("value"),
+                "type": result.get("type"),
+            }})
+    except Exception as e:
+        return _error(e)
+
+
+class BulkSetMetafieldsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    product_id: int                  = Field(..., description="Product ID to set metafields on")
+    metafields: List[Dict[str, str]] = Field(
+        ...,
+        description=(
+            "List of metafield objects, each with: namespace, key, value, "
+            "and optionally type (defaults to single_line_text_field). "
+            'Example: [{"namespace":"custom","key":"urgency_line","value":"Bestseller!"}]'
+        ),
+    )
+
+
+@mcp.tool(
+    name="shopify_set_metafields_bulk",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def shopify_set_metafields_bulk(params: BulkSetMetafieldsInput) -> str:
+    """
+    Set multiple metafields on a single product in one call (upsert each).
+    Useful for CRO setup: urgency_line, delivery_time, badges, feature cards, etc.
+    Each metafield needs: namespace, key, value. Type defaults to single_line_text_field.
+    """
+    try:
+        # Step 1: Get all existing metafields for this product
+        existing = await _request(
+            "GET",
+            f"products/{params.product_id}/metafields.json",
+            params={"limit": 250},
+        )
+        existing_mfs = existing.get("metafields", [])
+        existing_map: Dict[str, dict] = {}
+        for mf in existing_mfs:
+            existing_map[f"{mf['namespace']}.{mf['key']}"] = mf
+
+        results = []
+        for mf_input in params.metafields:
+            ns    = mf_input.get("namespace", "custom")
+            key   = mf_input.get("key", "")
+            value = mf_input.get("value", "")
+            mtype = mf_input.get("type", "single_line_text_field")
+            lookup = f"{ns}.{key}"
+
+            if not key or not value:
+                results.append({"key": key, "action": "skipped", "reason": "missing key or value"})
+                continue
+
+            try:
+                if lookup in existing_map:
+                    # Update
+                    mf_id = existing_map[lookup]["id"]
+                    body = {"metafield": {"value": value, "type": mtype}}
+                    data = await _request("PUT", f"metafields/{mf_id}.json", body=body)
+                    r = data.get("metafield", data)
+                    results.append({"key": f"{ns}.{key}", "action": "updated", "id": r.get("id"), "value": value})
+                else:
+                    # Create
+                    body = {"metafield": {"namespace": ns, "key": key, "value": value, "type": mtype}}
+                    data = await _request("POST", f"products/{params.product_id}/metafields.json", body=body)
+                    r = data.get("metafield", data)
+                    results.append({"key": f"{ns}.{key}", "action": "created", "id": r.get("id"), "value": value})
+            except Exception as inner_e:
+                results.append({"key": f"{ns}.{key}", "action": "error", "error": str(inner_e)[:200]})
+
+        return _fmt({
+            "product_id": params.product_id,
+            "total":      len(results),
+            "results":    results,
+        })
+    except Exception as e:
+        return _error(e)
+
+
+class DeleteMetafieldInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    metafield_id: int = Field(..., description="Metafield ID to delete (get from shopify_list_metafields)")
+
+
+@mcp.tool(
+    name="shopify_delete_metafield",
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+)
+async def shopify_delete_metafield(params: DeleteMetafieldInput) -> str:
+    """Delete a metafield by its ID. Use shopify_list_metafields first to get the ID."""
+    try:
+        await _request("DELETE", f"metafields/{params.metafield_id}.json")
+        return f"Metafield {params.metafield_id} deleted."
     except Exception as e:
         return _error(e)
 
